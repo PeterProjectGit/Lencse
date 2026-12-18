@@ -68,6 +68,6 @@ class Filter(
 
         fun byId(id: String?) = (NORMAL + TRIP).firstOrNull { it.id == id }
 
-        val SCENES = listOf("Spirál", "Julia-tánc", "Olvadás", "Kali-toll", "Aura-köd")
+        val SCENES = listOf("Űrhajó", "Katedrális", "Csillagköd", "Buborék-galaxis")
     }
 }

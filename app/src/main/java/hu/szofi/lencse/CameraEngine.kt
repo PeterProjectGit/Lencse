@@ -31,6 +31,8 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
     interface Listener {
         fun onLensLive(lens: Lens, previewSize: Size, gpuCrop: Boolean)
         fun onLensFailed(lens: Lens, why: String)
+        /** A kamera-rendszer pihenteti magát (túl sok hiba); ennyi ms múlva próbálja újra magától. */
+        fun onCooldown(ms: Long) {}
         fun onJpeg(bytes: ByteArray, shot: Shot)
         fun onShutterFired(shot: Shot)
     }
@@ -54,6 +56,9 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
     @Volatile var torch = false
     @Volatile var video = false
     @Volatile var running = false; private set
+    /** Takarékos mód melegben: az előnézet max 24 fps (a fotó minősége nem változik). */
+    @Volatile var eco = false
+        set(v) { if (field != v) { field = v; handler.post { repeat() } } }
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -69,6 +74,27 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
     private var focusUntil = 0L
     private var borrowedTorchId: String? = null
     private val shots = ConcurrentLinkedQueue<Shot>()
+
+    // ---- önjavítás: nem kalapáljuk a kamerát, ha baj van
+    /** Lencse → eddig az időpontig „beteg” (nem próbáljuk, másikat választunk). */
+    val sick = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val failTimes = ArrayDeque<Long>()
+    @Volatile var coolUntil = 0L; private set
+    private var coolLevel = 0
+    private var retryPosted = false
+    fun isSick(l: Lens) = (sick[l.key] ?: 0L) > SystemClock.uptimeMillis()
+
+    private val avail = object : CameraManager.AvailabilityCallback() {
+        override fun onCameraAvailable(id: String) {
+            // ha egy kamera „visszajött” (pl. a kamera-szolgáltatás újraindult), újra próbálkozunk – egyszer
+            if (!running || device != null || busy) return
+            val w = wanted ?: return
+            if (w.id != id) return
+            sick.remove(w.key)
+            handler.postDelayed({ if (running && device == null && !busy) { coolUntil = 0L; pump() } }, 600)
+        }
+    }
+    init { runCatching { cm.registerAvailabilityCallback(avail, handler) } }
 
     fun discover(): List<Lens> { lenses = Lens.discover(cm); return lenses }
 
@@ -111,6 +137,11 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
         if (!running || busy) return
         val l = wanted ?: return
         if (previewTex == null) return
+        val now = SystemClock.uptimeMillis()
+        if (now < coolUntil) {
+            if (!retryPosted) { retryPosted = true; handler.postAtTime({ retryPosted = false; pump() }, coolUntil + 50) }
+            return
+        }
         if (current === l && device != null) { setCropNow(wantedCrop); return }
         busy = true
         val g = ++gen
@@ -130,8 +161,12 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
                     configure(l, d, g)
                 }
                 override fun onDisconnected(d: CameraDevice) {
-                    d.close(); if (device === d) device = null
-                    if (g == gen) { busy = false }
+                    d.close()
+                    val wasOurs = device === d
+                    if (wasOurs) { device = null; current = null; session = null; extSession = null }
+                    if (g == gen) busy = false
+                    // pl. a kamera-szolgáltatás újraindult: kicsit várunk, aztán egyszer újra próbáljuk
+                    if (wasOurs && running) { wanted = wanted ?: l; handler.postDelayed({ if (running && device == null) pump() }, 1500) }
                 }
                 override fun onError(d: CameraDevice, error: Int) {
                     d.close(); if (device === d) device = null
@@ -152,6 +187,19 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
     private fun fail(l: Lens, why: String) {
         busy = false
         current = null
+        val now = SystemClock.uptimeMillis()
+        sick[l.key] = now + 90_000L                 // ezt a lencsét 1,5 percig hagyjuk pihenni
+        failTimes.addLast(now)
+        while (failTimes.isNotEmpty() && now - failTimes.first() > 60_000L) failTimes.removeFirst()
+        if (failTimes.size >= 3) {
+            // túl sok hiba egy percen belül → egyre hosszabb szünet (20 s, 40 s, 80 s, max 2 perc), nem pörgetjük a HAL-t
+            coolLevel = (coolLevel + 1).coerceAtMost(3)
+            val ms = (20_000L shl (coolLevel - 1)).coerceAtMost(120_000L)
+            coolUntil = now + ms
+            failTimes.clear()
+            Log.w(TAG, "kamera-hibák sorozata → $ms ms szünet")
+            listener.onCooldown(ms)
+        }
         if (wanted === l) wanted = null
         listener.onLensFailed(l, why)
     }
@@ -159,6 +207,7 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
     private fun done(l: Lens, g: Int) {
         if (g != gen) return
         busy = false
+        sick.remove(l.key); coolLevel = 0
         listener.onLensLive(l, previewSize, gpuCrop(l))
         // ha közben másik lencsét kértek, most jön az
         if (wanted !== l) pump() else if (abs(wantedCrop - crop) > 0.001f) setCropNow(wantedCrop)
@@ -188,14 +237,21 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
         val ext = if (hq && !video) l.bestExtension else null
         if (ext != null && tryExtension(l, d, g, st, ext)) return
         val map = l.map()
-        previewSize = pick(map.getOutputSizes(SurfaceTexture::class.java)?.toList(), 4f / 3f, 1920 * 1440)
+        previewSize = pick(map.getOutputSizes(SurfaceTexture::class.java)?.toList(), 4f / 3f, 1440 * 1080)
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
         val ps = Surface(st); previewSurface = ps
         val js = pick(map.getOutputSizes(ImageFormat.JPEG)?.toList(), 4f / 3f, Int.MAX_VALUE)
         val jr = ImageReader.newInstance(js.width, js.height, ImageFormat.JPEG, 5)
         jr.setOnImageAvailableListener({ r -> drainJpeg(r) }, handler)
         jpegReader = jr
-        val outs = listOf(ps, jr.surface).map { s -> OutputConfiguration(s).apply { l.physical?.let { setPhysicalCameraId(it) } } }
+        // stream use case: a HAL tudja, mi az előnézet és mi a fotó → könnyebb (kevésbé melegítő) feldolgozási útvonalat választhat
+        val useCases = l.chars.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES) ?: l.logical.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES)
+        val outs = listOf(ps to CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW.toLong(), jr.surface to CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_STILL_CAPTURE.toLong()).map { (sf, uc) ->
+            OutputConfiguration(sf).apply {
+                l.physical?.let { setPhysicalCameraId(it) }
+                if (useCases?.contains(uc) == true) runCatching { setStreamUseCase(uc) }
+            }
+        }
         try {
             d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec,
                 object : CameraCaptureSession.StateCallback() {
@@ -276,7 +332,7 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
             val b = newBuilder(d, if (video) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(ps)
             apply3A(b, still = false)
-            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(if (video) 30 else 15, 30))
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, if (video) android.util.Range(30, 30) else if (eco) android.util.Range(15, 24) else android.util.Range(15, 30))
             session?.setRepeatingRequest(b.build(), null, handler)
             extSession?.setRepeatingRequest(b.build(), exec, object : CameraExtensionSession.ExtensionCaptureCallback() {})
         } catch (e: Exception) { Log.e(TAG, "repeat", e) }
@@ -308,6 +364,13 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
             val ois = l.chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
             if (ois.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON))
                 setKey(b, l, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            if (!still) {
+                // előnézetnél nincs szükség a nehéz feldolgozásra: gyors zajszűrés/élesítés, elektronikus stabilizálás ki (az OIS marad)
+                setKey(b, l, CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                setKey(b, l, CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+                if (!video) b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)
+            }
             if (still && hq) {
                 setKey(b, l, CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 setKey(b, l, CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
@@ -442,7 +505,10 @@ class CameraEngine(private val cm: CameraManager, private val listener: Listener
     val isHqActive get() = extSession != null
     val hqName get() = Lens.extName(extType)
 
-    fun quit() { handler.post { closeDevice() }; thread.quitSafely() }
+    fun quit() { runCatching { cm.unregisterAvailabilityCallback(avail) }; handler.post { closeDevice() }; thread.quitSafely() }
+
+    /** Kézi újrapróbálás (pl. visszatérés az appba): a szünetet és a beteg-listát töröljük. */
+    fun resetHealth() = handler.post { coolUntil = 0L; coolLevel = 0; failTimes.clear(); sick.clear() }
 
     companion object { const val TAG = "Lencse" }
 }

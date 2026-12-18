@@ -78,6 +78,13 @@ class Lens(
         fun fmtZoom(z: Float): String =
             if (kotlin.math.abs(z - z.roundToInt()) < 0.05f) "${z.roundToInt()}×" else "%.1f×".format(z)
 
+        /** A Samsung-extensionök lekérdezése lassú lehet (külön szolgáltatás) → háttérben, az indulás után. */
+        fun loadExtensions(cm: CameraManager, ls: List<Lens>) {
+            for (l in ls) if (l.physical == null) l.extensions = runCatching {
+                cm.getCameraExtensionCharacteristics(l.id).supportedExtensions.toIntArray()
+            }.getOrDefault(intArrayOf())
+        }
+
         fun discover(cm: CameraManager): List<Lens> {
             val out = mutableListOf<Lens>()
             val ids = runCatching { cm.cameraIdList.toList() }.getOrDefault(emptyList())
@@ -108,12 +115,7 @@ class Lens(
             out.retainAll { !it.front || it in fronts }
             for (l in out) {
                 l.detail = "%.0f MP · %d mm".format(l.megapixels(), l.eqFocal().roundToInt())
-                if (l.physical == null) {
-                    l.extensions = runCatching {
-                        cm.getCameraExtensionCharacteristics(l.id).supportedExtensions.toIntArray()
-                    }.getOrDefault(intArrayOf())
-                }
-                Log.i(TAG, "lencse ${l.label}: kamera ${l.id} fizikai ${l.physical} ${l.detail} hwZoom=${l.hwZoom} ext=${l.extensions.toList()}")
+                Log.i(TAG, "lencse ${l.label}: kamera ${l.id} fizikai ${l.physical} ${l.detail} hwZoom=${l.hwZoom}")
             }
             return rear + fronts
         }

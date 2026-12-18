@@ -386,6 +386,16 @@ class IconButton(ctx: Context, var glyph: String) : View(ctx) {
                 c.drawLine(cx + s * 0.94f, cy - s * 0.34f, cx + s * 0.94f + s * 0.05f, cy - s * 0.85f, p)
                 c.drawLine(cx - s * 0.94f, cy + s * 0.34f, cx - s * 0.94f - s * 0.05f, cy + s * 0.85f, p)
             }
+            "lamp" -> {
+                p.style = Paint.Style.FILL
+                c.drawCircle(cx, cy, s * 0.42f, p)
+                p.style = Paint.Style.STROKE
+                for (i in 0 until 8) {
+                    val a = i * PI / 4
+                    c.drawLine(cx + cos(a).toFloat() * s * 0.66f, cy + sin(a).toFloat() * s * 0.66f,
+                        cx + cos(a).toFloat() * s * 0.95f, cy + sin(a).toFloat() * s * 0.95f, p)
+                }
+            }
             "close" -> { c.drawLine(cx - s * 0.6f, cy - s * 0.6f, cx + s * 0.6f, cy + s * 0.6f, p); c.drawLine(cx + s * 0.6f, cy - s * 0.6f, cx - s * 0.6f, cy + s * 0.6f, p) }
             "hq" -> {
                 p.style = Paint.Style.FILL; p.textAlign = Paint.Align.CENTER; p.textSize = r * 0.62f; p.typeface = Typeface.DEFAULT_BOLD

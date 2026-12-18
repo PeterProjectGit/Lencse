@@ -53,6 +53,10 @@ class GlRenderer {
     // FBO-k
     private var snapFbo = 0; private var snapTex = 0; private val snapW = 540; private val snapH = 720
     private var probeFbo = 0; private var probeTex = 0
+    private var bgFbo = 0; private var bgTexId = 0; private var bgW = 0; private var bgH = 0
+    private val bgScale get() = if (eco) 0.34f else 0.5f
+    /** Takarékos mód (túlmelegedésnél): kisebb háttér-felbontás, ritkább képkocka. */
+    @Volatile var eco = false
     private var qrFbo = 0; private var qrTex = 0; private var qrW = 0; private var qrH = 0
     private var qrBuf: ByteBuffer? = null
 
@@ -207,7 +211,8 @@ class GlRenderer {
         val continuous = scene != Scene.CAMERA || freeze > 0f || sceneMix > 0f
         val nowMs = ft / 1_000_000L
         // max ~60 fps folyamatos módban
-        if (continuous && !camFrame && nowMs - lastDraw < 15) { requestRenderNow(); return@FrameCallback }
+        val minGap = if (scene == Scene.TRIP) (if (eco) 48L else 31L) else (if (eco) 31L else 15L)
+        if (continuous && nowMs - lastDraw < minGap) { requestRenderNow(); return@FrameCallback }
         lastDraw = nowMs
         drawFrame()
         if (continuous) requestRenderNow()
@@ -342,9 +347,27 @@ class GlRenderer {
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, probeTex)
-        // 2) a teljes kép
-        GLES30.glViewport(0, 0, W, H)
+        // 2) a fraktál-háttér fél felbontásban (a raymarching drága) → FBO
+        val bw = (W * bgScale).toInt().coerceAtLeast(1); val bh = (H * bgScale).toInt().coerceAtLeast(1)
+        if (bgFbo == 0 || bw != bgW || bh != bgH) {
+            if (bgFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(bgFbo), 0); GLES30.glDeleteTextures(1, intArrayOf(bgTexId), 0) }
+            val f = fbo(bw, bh); bgFbo = f.first; bgTexId = f.second; bgW = bw; bgH = bh
+        }
         GLES30.glUniform1i(p.u("uProbeMode"), 0)
+        GLES30.glUniform1f(p.u("uBgScale"), bgScale)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bgFbo)
+        GLES30.glViewport(0, 0, bw, bh)
+        GLES30.glUniform1i(p.u("uBgPass"), 1)
+        quad(p, -1f, -1f, 1f, 1f)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        // 3) a teljes kép: kamera-ablak + háttér a textúrából
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bgTexId)
+        GLES30.glUniform1i(p.u("uBg"), 2)
+        GLES30.glUniform1i(p.u("uBgPass"), 0)
+        GLES30.glViewport(0, 0, W, H)
         quad(p, -1f, -1f, 1f, 1f)
     }
 

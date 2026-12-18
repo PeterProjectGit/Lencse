@@ -374,12 +374,78 @@ vec3 sceneAura(vec2 p, float t){                   // lágy, áramló szivárvá
     return col * (0.55 + 0.45 * f);
 }
 
+
+// ---- Űrhajó / Katedrális: végtelen Menger-szivacs folyosó, amiben előre repülsz (raymarching)
+float sdBox3(vec3 p, vec3 b){ vec3 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0); }
+float mapHall(vec3 p, out float trap){
+    p = mod(p + 1.0, 2.0) - 1.0;
+    float d = sdBox3(p, vec3(1.0));
+    float s = 1.0; trap = 1e9;
+    for (int m = 0; m < 4; m++) {
+        vec3 a = mod(p * s, 2.0) - 1.0;
+        s *= 3.0;
+        vec3 r = abs(1.0 - 3.0 * abs(a));
+        float da = max(r.x, r.y), db = max(r.y, r.z), dc = max(r.z, r.x);
+        d = max(d, (min(da, min(db, dc)) - 1.0) / s);
+        trap = min(trap, dot(r, r));
+    }
+    return d;
+}
+vec3 sceneHall(vec2 p, float t, float hueOff, float speed, float roll){
+    vec3 dir = normalize(vec3(p * 0.85, 1.0));
+    dir.xy = rot(t * roll) * dir.xy;
+    dir.xz = rot(0.18 * sin(t * 0.07)) * dir.xz;
+    dir.yz = rot(0.12 * sin(t * 0.05 + 1.0)) * dir.yz;
+    vec3 ro = vec3(0.08 * sin(t * 0.11), 0.06 * cos(t * 0.09), t * speed);
+    float tt = 0.0, trap = 0.0; int i;
+    vec3 glow = vec3(0.0);
+    for (i = 0; i < 64; i++) {
+        vec3 q = ro + dir * tt;
+        float d = mapHall(q, trap);
+        float g = 0.004 / (0.004 + d * d * 60.0);
+        glow += pal(trap * 0.12 + tt * 0.08 + hueOff + t * 0.02) * g * 0.06 * exp(-tt * 0.18);
+        if (d < 0.0015 * tt || tt > 14.0) break;
+        tt += d * 0.92;
+    }
+    vec3 c = pal(trap * 0.15 + tt * 0.07 + hueOff + t * 0.02);
+    float ao = 1.0 - float(i) / 64.0;
+    float fog = exp(-tt * 0.16);
+    vec3 col = c * ao * ao * fog * 1.1 + vec3(0.35, 0.06, 0.45) * (1.0 - fog) * 0.6 + glow;
+    return 1.0 - exp(-col * 1.6);
+}
+
+// ---- Csillagköd: térfogati Kali-fraktál, amin keresztül repülsz
+vec3 sceneNebula(vec2 p, float t, float tile, float fk, float con, float hue){
+    vec3 dir = normalize(vec3(p * 0.9, 1.0));
+    dir.xz = rot(0.35 * sin(t * 0.031)) * dir.xz;
+    dir.yz = rot(0.25 * sin(t * 0.023 + 1.3)) * dir.yz;
+    dir.xy = rot(t * 0.02) * dir.xy;
+    vec3 from = vec3(1.0, 0.5, 0.5) + vec3(0.13, 0.07, 1.0) * t * 0.055;
+    float s = 0.1, fade = 1.0;
+    vec3 acc = vec3(0.0);
+    for (int r = 0; r < 14; r++) {
+        vec3 q = from + s * dir * 0.5;
+        q = abs(vec3(tile) - mod(q, vec3(tile * 2.0)));
+        float pa = 0.0, a = 0.0;
+        for (int i = 0; i < 13; i++) {
+            q = abs(q) / dot(q, q) - fk;
+            float l = length(q);
+            a += abs(l - pa);
+            pa = l;
+        }
+        a = min(a * a * a * con, 2.5);
+        acc += pal(s * 1.9 + log(1.0 + a) * 0.22 + hue + t * 0.012) * a * fade;
+        fade *= 0.8;
+        s += 0.1;
+    }
+    return 1.0 - exp(-acc * 0.6);
+}
+
 vec3 scene(int id, vec2 p, float t){
-    if (id == 0) return sceneSpiral(p, t);
-    if (id == 1) return sceneJulia(p, t);
-    if (id == 2) return sceneMelt(p, t);
-    if (id == 3) return sceneKali(p, t);
-    return sceneAura(p, t);
+    if (id == 0) return sceneHall(p, t, 0.0, 0.35, 0.05);
+    if (id == 1) return sceneHall(p.yx, t * 0.8 + 40.0, 0.45, 0.28, -0.035);
+    if (id == 2) return sceneNebula(p, t, 1.0, 0.56, 0.0002, 0.0);
+    return sceneNebula(p.yx, t * 1.2 + 25.0, 1.3, 0.62, 0.0002, 0.5);
 }
 """
 
@@ -396,6 +462,10 @@ uniform vec3 uBurst;             // exponálás-hullám: x, y, eltelt idő (s)
 uniform sampler2D uProbe;        // exponáló alatti háttérszín (időben simítva)
 uniform int uProbeMode;          // 1: csak a mintavételi pontokat számoljuk
 uniform float uSceneT;
+uniform int uBgPass;             // 1: csak a háttér (fél felbontású FBO-ba)
+uniform float uBgScale;
+uniform sampler2D uBg;
+vec3 bgTex(vec2 px){ return texture(uBg, px / uRes).rgb; }
 
 vec2 toP(vec2 px){ return (px - uRes * 0.5) / min(uRes.x, uRes.y) * 2.0; }
 
@@ -427,6 +497,7 @@ vec3 background(vec2 px){
 
 void main(){
     vec2 px = gl_FragCoord.xy;
+    if (uBgPass == 1) { o = vec4(background(gl_FragCoord.xy / uBgScale), 1.0); return; }
     if (uProbeMode == 1) {
         // 4 mintavételi pont az exponáló körül → a főmenet átlagolja
         float i = floor(px.x);
@@ -460,10 +531,10 @@ void main(){
         // a fraktál „átüt” a képen: halvány színfátyol, a szélen a valódi fraktál
         vec3 veil = pal(dot(px / uRes, vec2(0.7, 0.45)) + uSceneT * 0.03);
         col = cam + veil * 0.07;
-        if (edge > 0.02) col += background(px) * 0.5 * edge * edge * edge;
+        if (edge > 0.02) col += bgTex(px) * 0.5 * edge * edge * edge;
         col += hsv2rgb(vec3(fract(ang / TAU + uSceneT * 0.05), 0.85, 1.0)) * exp(d / 3.0) * 0.9;
     } else {
-        col = background(px);
+        col = bgTex(px);
         // fényudvar az ablak körül
         col += hsv2rgb(vec3(fract(ang / TAU + uSceneT * 0.05), 0.8, 1.0)) * exp(-d / 10.0) * 0.55;
         col *= 0.75 + 0.25 * smoothstep(0.0, band * 2.0, d);

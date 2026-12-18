@@ -101,7 +101,9 @@ class ScanActivity : Activity() {
     @SuppressLint("MissingPermission")
     private fun openCamera(attempt: Int = 0) {
         val ls = Lens.discover(cm).filter { !it.front }
-        val l = ls.minByOrNull { it.base } ?: return
+        val l = ls.minByOrNull { it.base } ?: run {
+            runOnUiThread { status.text = "A kamerarendszer most nem elérhető – indítsd újra a telefont" }; return
+        }
         lens = l
         try {
             cm.openCamera(l.id, exec, object : CameraDevice.StateCallback() {

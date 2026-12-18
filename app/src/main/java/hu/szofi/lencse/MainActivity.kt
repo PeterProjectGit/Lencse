@@ -102,7 +102,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     private var setVolZoom get() = prefs.getBoolean("volzoom", true); set(v) { prefs.edit().putBoolean("volzoom", v).apply() }
     private var setRgb get() = prefs.getBoolean("rgb", true); set(v) { prefs.edit().putBoolean("rgb", v).apply() }
     private var setAutoQr get() = prefs.getBoolean("autoqr", true); set(v) { prefs.edit().putBoolean("autoqr", v).apply() }
-    private var setShake get() = prefs.getBoolean("shake", true); set(v) { prefs.edit().putBoolean("shake", v).apply() }
+    private var setShake get() = prefs.getBoolean("shake2", false); set(v) { prefs.edit().putBoolean("shake2", v).apply() }
     private var setHq get() = prefs.getBoolean("hq", false); set(v) { prefs.edit().putBoolean("hq", v).apply() }
 
     // ---------------------------------------------------------------- nézetek
@@ -118,6 +118,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     private lateinit var torchBtn: IconButton
     private lateinit var hqBtn: IconButton
     private lateinit var capBtn: IconButton
+    private lateinit var lampBtn: IconButton
     private lateinit var tripOrb: TripOrb
     private lateinit var lensBar: LinearLayout
     private lateinit var zoomChip: TextView
@@ -169,10 +170,11 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         mode = if (captureIntent) Mode.PHOTO else runCatching { Mode.valueOf(prefs.getString("mode", "PHOTO")!!) }.getOrDefault(Mode.PHOTO)
         filterNormal = Filter.byId(prefs.getString("filter", "natur"))?.takeIf { it.trip < 0 } ?: Filter.NORMAL[0]
         filterTrip = Filter.byId(prefs.getString("tfilter", "t_aura"))?.takeIf { it.trip >= 0 } ?: Filter.TRIP[2]
-        sceneIdx = prefs.getInt("scene", 0)
+        sceneIdx = prefs.getInt("scene2", 0).mod(Filter.SCENES.size)
         stampState = Looks.Stamp(prefs.getString("cap_text", "")!!, prefs.getInt("cap_style", 0), prefs.getInt("cap_pos", 2), prefs.getBoolean("cap_date", false))
         engine.hq = setHq
         lenses = engine.discover()
+        Thread { Lens.loadExtensions(cm, lenses); ui { updateHqUi() } }.start()
         val saved = lenses.firstOrNull { it.key == prefs.getString("lens", null) }
         uiLens = saved ?: lenses.filter { !it.front }.minByOrNull { it.eqFocal() } ?: lenses.firstOrNull()
         uiZoom = prefs.getFloat("zoom", uiLens?.base ?: 1f).let { z -> uiLens?.let { l -> z.coerceIn(l.base, l.base * l.maxCrop) } ?: z }
@@ -217,6 +219,10 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         orientationL.enable()
         if (setShake) sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         updateGuardDot()
+        engine.resetHealth()
+        sleeping = false
+        thermal(true)
+        poke()
         if (light) applyLightBrightness() else startCamera()
     }
 
@@ -224,6 +230,8 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         resumed = false; active = false
         orientationL.disable()
         sensors.unregisterListener(this)
+        thermal(false)
+        uiH.removeCallbacks(sleepRun)
         if (recording) stopRecording()
         engine.stop()
         gl.camLive = false
@@ -255,9 +263,12 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     }
 
     private fun startCamera() {
-        if (!resumed || light) return
+        if (!resumed || light || sleeping) return
+
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-        val l = uiLens ?: run { showHint("Nem találtam működő kamerát.", sticky = true); return }
+        if (lenses.isEmpty()) lenses = engine.discover()
+        val l = uiLens ?: lenses.filter { !it.front }.minByOrNull { it.base }?.also { uiLens = it; uiZoom = it.base; rebuildLensBar() }
+            ?: run { showHint("A telefon most egyetlen kamerát sem lát (a kamera-szolgáltatás leállt). Indítsd újra a telefont.", sticky = true); return }
         updateQrSink()
         engine.start(l, uiZoom / l.base)
     }
@@ -302,14 +313,28 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
 
     override fun onLensFailed(lens: Lens, why: String) = ui {
         switching = false
-        showHint("A(z) ${lens.label} lencse most nem indult el ($why).")
-        val back = liveLens ?: lenses.firstOrNull { !it.front && it !== lens } ?: return@ui
+        if (runCatching { cm.cameraIdList.isEmpty() }.getOrDefault(true)) {
+            showHint("A telefon kamerarendszere most nem elérhető (a Samsung kamera-szolgáltatás leállt). Indítsd újra a telefont.", sticky = true)
+            return@ui
+        }
+        // másik, egészséges lencsére váltunk – egy kiesett kamera ne vigye magával a többit
+        val back = (listOfNotNull(liveLens) + lenses.filter { !it.front } + lenses)
+            .firstOrNull { it !== lens && !engine.isSick(it) }
+        if (back == null) {
+            showHint("A(z) ${lens.label} most nem indult el. Kicsit pihentetem a kamerát, aztán magától újra próbálja.", sticky = true)
+            return@ui
+        }
+        showHint("A(z) ${lens.label} most nem indult el ($why) – átváltottam erre: ${back.label}")
         uiLens = back; uiZoom = back.base
-        highlightLens()
+        highlightLens(); layoutAll()
         engine.request(back, 1f)
     }
 
     override fun onShutterFired(shot: CameraEngine.Shot) {}
+
+    override fun onCooldown(ms: Long) = ui {
+        showHint("Sok kamerahiba jött egymás után – ${ms / 1000} mp-ig pihentetem, aztán magától újra próbálja.", sticky = true)
+    }
 
     override fun onJpeg(bytes: ByteArray, shot: CameraEngine.Shot) {
         val c = shot.tag as? ShotCtx ?: ShotCtx(Filter.NORMAL[0], null, 0f, liveLens ?: return)
@@ -359,7 +384,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         val hi = (tele ?: uw ?: cur).let { it.base * it.maxCrop }
         val z = zIn.coerceIn(lo, hi)
         val target = when {
-            cur === uw && tele != null && z >= tele.base * 1.0f && zIn > uiZoom -> tele
+            cur === uw && tele != null && !engine.isSick(tele) && z >= tele.base * 1.0f && zIn > uiZoom -> tele
             cur === tele && uw != null && z < tele.base * 0.985f -> uw
             else -> cur
         }
@@ -580,8 +605,9 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     // =====================================================================
     // QR – mindig figyel (takarékosan), és a kódot a megfelelő appban nyitja meg
     private fun updateQrSink() {
-        val want = !light && !trip && !recording && !captureIntent && (mode == Mode.QR || (setAutoQr && mode == Mode.PHOTO))
-        gl.qrInterval = if (mode == Mode.QR) 140L else 420L
+        val hot = thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        val want = !light && !trip && !recording && !captureIntent && (mode == Mode.QR || (setAutoQr && mode == Mode.PHOTO && !hot))
+        gl.qrInterval = if (mode == Mode.QR) 160L else 600L
         gl.qrSink = if (!want) null else { buf, w, h ->
             qr.scanRgba(buf, w, h) { hit ->
                 gl.qrBusy = false
@@ -651,12 +677,59 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
             start()
         }
         sceneIdx = next
-        prefs.edit().putInt("scene", next).apply()
+        prefs.edit().putInt("scene2", next).apply()
         sceneChip.text = "✦ " + Filter.SCENES[next]
         gl.requestRender()
     }
 
     private lateinit var shutterSpring: Spring
+
+    // =====================================================================
+    // Hő: ha a telefon túlmelegszik, takarékra váltunk; kritikusnál a kamerát is pihentetjük
+    private var thermalStatus = 0
+    private val thermalL = PowerManager.OnThermalStatusChangedListener { st -> ui { onThermal(st) } }
+    private fun thermal(on: Boolean) {
+        val pm = getSystemService(PowerManager::class.java)
+        if (on) { runCatching { pm.addThermalStatusListener(mainExecutor, thermalL) }; onThermal(pm.currentThermalStatus) }
+        else runCatching { pm.removeThermalStatusListener(thermalL) }
+    }
+    private fun onThermal(st: Int) {
+        val prev = thermalStatus
+        thermalStatus = st
+        gl.eco = st >= PowerManager.THERMAL_STATUS_SEVERE
+        updateQrSink()
+        // a fotózást SOHA nem tiltjuk meleg miatt – csak minden mást visszaveszünk, ami nem kell a képhez
+        engine.eco = st >= PowerManager.THERMAL_STATUS_SEVERE
+        if (st >= PowerManager.THERMAL_STATUS_SEVERE && prev < PowerManager.THERMAL_STATUS_SEVERE)
+            showHint("Meleg a telefon – takarékos mód (a fotózás ugyanúgy megy)")
+    }
+
+    // Alvás: 2 perc érintés nélkül → a kamera leáll (ez a legnagyobb hőforrás), koppintásra azonnal visszajön
+    private var sleeping = false
+    private val sleepRun = Runnable { goSleep() }
+    private fun poke() {
+        uiH.removeCallbacks(sleepRun)
+        uiH.postDelayed(sleepRun, 120_000L)
+    }
+    private fun goSleep() {
+        if (!resumed || recording || light || panel != null || sleeping) return
+        sleeping = true
+        engine.stop(); gl.camLive = false; liveLens = null
+        showHint("💤 Alvó mód – koppints bárhova a folytatáshoz", sticky = true)
+    }
+    private fun wake() {
+        if (!sleeping) return
+        sleeping = false
+        hint.visibility = View.GONE
+        startCamera()
+    }
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            poke()
+            if (sleeping) { wake(); return true }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
 
     // =====================================================================
     // LÁMPA – erős rázásra
@@ -736,7 +809,8 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     private fun updateLightUi() {
         val rgb = gl.lightMode == 1
         dial.dark = !rgb
-        lightLabel.text = if (rgb) "RGB-LÁMPA · rázd meg a visszatéréshez" else "LÁMPA · rázd meg a visszatéréshez"
+        val back = if (setShake) "rázd meg vagy ✕ a visszatéréshez" else "✕ a visszatéréshez"
+        lightLabel.text = if (rgb) "RGB-LÁMPA · $back" else "LÁMPA · $back"
         lightLabel.setTextColor(if (rgb) Color.WHITE else 0xFF141018.toInt())
         lightClose.tint = if (rgb) Color.WHITE else 0xFF141018.toInt()
         lightClose.bg = if (rgb) 0x40000000 else 0x22000000
@@ -745,6 +819,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     // =====================================================================
     // Hangerő gombok
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        poke(); if (sleeping) { wake(); return true }
         if (panel == null && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             if (light) {
                 dial.value = (dial.value + if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 0.08f else -0.08f).coerceIn(0.02f, 1f)
@@ -831,7 +906,8 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         torchBtn = IconButton(this, "bolt").apply { setOnClickListener { tap(this); toggleTorch() } }
         hqBtn = IconButton(this, "hq").apply { setOnClickListener { tap(this); toggleHq() } }
         capBtn = IconButton(this, "Aa").apply { setOnClickListener { tap(this); openCaptionPanel() } }
-        topBtn(gearBtn); topBtn(torchBtn); topBtn(hqBtn); topBtn(capBtn)
+        lampBtn = IconButton(this, "lamp").apply { setOnClickListener { tap(this); enterLight() } }
+        topBtn(gearBtn); topBtn(torchBtn); topBtn(hqBtn); topBtn(capBtn); topBtn(lampBtn)
         topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         sceneChip = label("✦ " + Filter.SCENES[sceneIdx], 13f).apply {
             setPadding(dpi(12f), dpi(8f), dpi(12f), dpi(8f)); background = glass(40f, 0x59000000, 0x33FFFFFF)
@@ -989,7 +1065,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         var rect: RectF
         val showNormal = !trip && !compact
         topBar.visibility = if (compact) View.GONE else View.VISIBLE
-        listOf(gearBtn, torchBtn, hqBtn, capBtn).forEach { it.visibility = if (trip) View.GONE else View.VISIBLE }
+        listOf(gearBtn, torchBtn, hqBtn, capBtn, lampBtn).forEach { it.visibility = if (trip) View.GONE else View.VISIBLE }
         sceneChip.visibility = if (trip) View.VISIBLE else View.GONE
         filterScroll.visibility = if (showNormal) View.VISIBLE else View.GONE
         modeRow.visibility = if (trip) View.GONE else View.VISIBLE
@@ -1143,6 +1219,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     private fun goZoomStop(z: Float) {
         val uw = uw(); val tele = tele()
         val target = if (tele != null && z >= tele.base) tele else uw ?: return
+        if (engine.isSick(target)) { showHint("A(z) ${target.label} most pihen egy kicsit (hiba után) – pár perc múlva újra elérhető."); return }
         if (target !== uiLens) pickLens(target, z) else setDisplayZoom(z)
         updateZoomChip(true); uiH.removeCallbacks(zoomHide); uiH.postDelayed(zoomHide, 800)
     }
@@ -1153,6 +1230,8 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         lensBar.visibility = if (l?.front == true) View.GONE else View.VISIBLE
         val nearest = lensChips.minByOrNull { abs(ln(it.second) - ln(uiZoom)) }?.second
         for ((tv, z) in lensChips) {
+            val target = if ((tele()?.base ?: 99f) <= z) tele() else uw()
+            tv.alpha = if (target != null && engine.isSick(target)) 0.3f else 1f
             val on = l?.front != true && z == nearest
             tv.setTextColor(if (on) Pal.BG else Pal.TXT)
             tv.background = if (on) glass(40f, Pal.LIME, 0) else null
@@ -1434,7 +1513,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         section(p, "VEZÉRLÉS")
         p.addView(toggleRow("Hangerő gombok = zoom", "Kikapcsolva: exponálás", setVolZoom) { setVolZoom = it })
         p.addView(toggleRow("Automatikus QR", "Fotó módban is figyel; ha lát egy kódot, felajánlja", setAutoQr) { setAutoQr = it; updateQrSink() })
-        p.addView(toggleRow("Rázós lámpa", "Erős rázás: fehér/RGB lámpa a kijelzőn; újabb rázás: vissza", setShake) {
+        p.addView(toggleRow("Rázós lámpa (óvatosan!)", "Alapból KI: a laza kamera-csatlakozó miatt az erős rázás kockázatos. A lámpa a felső sáv ☀ gombjáról is indul.", setShake) {
             setShake = it
             sensors.unregisterListener(this)
             if (it) sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { s -> sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME) }
