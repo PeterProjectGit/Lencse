@@ -1,0 +1,2 @@
+-keep class hu.szofi.lencse.** { *; }
+-dontwarn com.google.**

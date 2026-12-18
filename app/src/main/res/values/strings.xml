@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="guard_name">Lencse-őr</string>
+    <string name="guard_desc">Letakarja az Instagram kameraváltó gombját, kilépteti az appokat a hibás hátsó fő kameráról, és a BudapestGO-widget Scan gombjára a Lencse villámgyors szkennerét nyitja meg. Takarékos: csak ablakváltásra és kattintásra ébred.</string>
+</resources>
